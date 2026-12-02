@@ -1,0 +1,38 @@
+.env
+.env.*
+!.env.example
+
+node_modules/
+.next/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.DS_Store
+
+.pytest_cache/
+.coverage
+htmlcov/
+*.log
+.terraform/
+terraform.tfstate*
+terraform.tfvars
+terraform.tfvars.json
+backups/
+*.dump
+*.pem
+*.key
+
+# Local/runtime artifacts that must never be versioned
+*.db
+*.sqlite3
+*.tsbuildinfo
+frontend/test-results/
+frontend/playwright-report/
+.ruff_cache/
+.agent-runtime/
+# Files the Claude desktop app saves into this folder
+Claude outputs/
+
+# ./run-local.sh state (database, venv, secrets, logs)
+.local-dev/

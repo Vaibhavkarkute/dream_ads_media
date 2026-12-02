@@ -1,0 +1,174 @@
+name: DreamsAdverstings CI/CD
+
+on:
+  push:
+    branches: [main, staging]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.11', cache: pip, cache-dependency-path: backend/requirements.txt }
+      - run: pip install -r backend/requirements.txt ruff==0.17.6 pytest
+      - run: ruff check backend/app backend/tests
+      # All six backend suites (auth/OTP, pricing, endpoint checkpoints, dashboard,
+      # production upgrade, marketplace) gate the build, matching scripts/run_45_agents.py (D09).
+      - run: pytest -q backend/tests
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+          APP_ENV: test
+          DATABASE_URL: sqlite:///./ci_test.db
+          DEV_OTP_ECHO: 'true'
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: frontend } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '20', cache: npm, cache-dependency-path: frontend/package-lock.json }
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:e2e
+        env: { CI: 'true' }
+
+  security:
+    needs: [backend, frontend]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          ignore-unfixed: true
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+      - uses: SonarSource/sonarqube-scan-action@v5
+        if: ${{ vars.SONAR_HOST_URL != '' }}
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
+
+  image:
+    if: github.event_name == 'push'
+    needs: [backend, frontend, security]
+    runs-on: ubuntu-latest
+    permissions: { contents: read, packages: write }
+    outputs:
+      image-tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: meta
+        run: echo "tag=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: backend
+          file: infrastructure/docker/Dockerfile.backend
+          push: true
+          tags: ghcr.io/${{ github.repository_owner }}/dreamsadverstings-backend:${{ github.sha }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: frontend
+          file: infrastructure/docker/Dockerfile.frontend
+          push: true
+          tags: ghcr.io/${{ github.repository_owner }}/dreamsadverstings-frontend:${{ github.sha }}
+
+  deploy-ecs:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push' && vars.ENABLE_AWS_ECS_DEPLOY == 'true'
+    needs: [image]
+    runs-on: ubuntu-latest
+    permissions: { id-token: write, contents: read }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'ap-south-1' }}
+      - uses: aws-actions/amazon-ecr-login@v2
+        id: ecr
+      - name: Build and push immutable release images
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          docker build -f infrastructure/docker/Dockerfile.backend -t "$REGISTRY/dreamsadverstings-backend:$SHA" ./backend
+          docker build -f infrastructure/docker/Dockerfile.frontend -t "$REGISTRY/dreamsadverstings-frontend:$SHA" ./frontend
+          docker push "$REGISTRY/dreamsadverstings-backend:$SHA"
+          docker push "$REGISTRY/dreamsadverstings-frontend:$SHA"
+      - name: Run one-off migration task
+        env:
+          CLUSTER: ${{ vars.ECS_CLUSTER }}
+          TASK: ${{ vars.ECS_MIGRATION_TASK_DEFINITION }}
+          SUBNETS: ${{ vars.ECS_PRIVATE_SUBNETS }}
+          SECURITY_GROUP: ${{ vars.ECS_TASK_SECURITY_GROUP }}
+          IMAGE: ${{ steps.ecr.outputs.registry }}/dreamsadverstings-backend:${{ github.sha }}
+        run: |
+          set -euo pipefail
+          OVERRIDES=$(jq -n --arg image "$IMAGE" '{containerOverrides:[{name:"backend",image:$image,command:["alembic","upgrade","head"]}]}')
+          TASK_ARN=$(aws ecs run-task --cluster "$CLUSTER" --task-definition "$TASK" --launch-type FARGATE --network-configuration "awsvpcConfiguration={subnets=[$SUBNETS],securityGroups=[$SECURITY_GROUP],assignPublicIp=DISABLED}" --overrides "$OVERRIDES" --query 'tasks[0].taskArn' --output text)
+          test "$TASK_ARN" != None
+          aws ecs wait tasks-stopped --cluster "$CLUSTER" --tasks "$TASK_ARN"
+          CODE=$(aws ecs describe-tasks --cluster "$CLUSTER" --tasks "$TASK_ARN" --query 'tasks[0].containers[0].exitCode' --output text)
+          test "$CODE" = 0
+      - name: Register task definitions and deploy with rollback
+        env:
+          CLUSTER: ${{ vars.ECS_CLUSTER }}
+          BACKEND_SERVICE: ${{ vars.ECS_BACKEND_SERVICE }}
+          FRONTEND_SERVICE: ${{ vars.ECS_FRONTEND_SERVICE }}
+          BACKEND_FAMILY: ${{ vars.ECS_BACKEND_TASK_FAMILY }}
+          FRONTEND_FAMILY: ${{ vars.ECS_FRONTEND_TASK_FAMILY }}
+          BACKEND_IMAGE: ${{ steps.ecr.outputs.registry }}/dreamsadverstings-backend:${{ github.sha }}
+          FRONTEND_IMAGE: ${{ steps.ecr.outputs.registry }}/dreamsadverstings-frontend:${{ github.sha }}
+          HEALTH_URL: ${{ vars.HEALTH_URL }}
+        run: |
+          set -euo pipefail
+          previous_backend=$(aws ecs describe-services --cluster "$CLUSTER" --services "$BACKEND_SERVICE" --query 'services[0].taskDefinition' --output text)
+          previous_frontend=$(aws ecs describe-services --cluster "$CLUSTER" --services "$FRONTEND_SERVICE" --query 'services[0].taskDefinition' --output text)
+          register_revision() {
+            local family="$1" container="$2" image="$3" file
+            file=$(mktemp)
+            aws ecs describe-task-definition --task-definition "$family" --query taskDefinition --output json \
+              | jq --arg container "$container" --arg image "$image" 'del(.taskDefinitionArn,.revision,.status,.requiresAttributes,.compatibilities,.registeredAt,.registeredBy) | .containerDefinitions |= map(if .name == $container then .image = $image else . end)' > "$file"
+            aws ecs register-task-definition --cli-input-json "file://$file" --query 'taskDefinition.taskDefinitionArn' --output text
+            rm -f "$file"
+          }
+          rollback() {
+            aws ecs update-service --cluster "$CLUSTER" --service "$BACKEND_SERVICE" --task-definition "$previous_backend" >/dev/null || true
+            aws ecs update-service --cluster "$CLUSTER" --service "$FRONTEND_SERVICE" --task-definition "$previous_frontend" >/dev/null || true
+            aws ecs wait services-stable --cluster "$CLUSTER" --services "$BACKEND_SERVICE" "$FRONTEND_SERVICE" || true
+          }
+          new_backend=$(register_revision "$BACKEND_FAMILY" backend "$BACKEND_IMAGE")
+          new_frontend=$(register_revision "$FRONTEND_FAMILY" frontend "$FRONTEND_IMAGE")
+          aws ecs update-service --cluster "$CLUSTER" --service "$BACKEND_SERVICE" --task-definition "$new_backend" >/dev/null
+          aws ecs update-service --cluster "$CLUSTER" --service "$FRONTEND_SERVICE" --task-definition "$new_frontend" >/dev/null
+          if ! aws ecs wait services-stable --cluster "$CLUSTER" --services "$BACKEND_SERVICE" "$FRONTEND_SERVICE"; then
+            echo 'ECS rollout failed; restoring previous task definitions.' >&2
+            rollback
+            exit 1
+          fi
+          healthy=false
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent "$HEALTH_URL" >/dev/null; then healthy=true; break; fi
+            sleep 5
+          done
+          if [[ "$healthy" != true ]]; then
+            echo 'Application readiness failed; restoring previous task definitions.' >&2
+            rollback
+            exit 1
+          fi

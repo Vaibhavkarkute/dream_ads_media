@@ -1,0 +1,8 @@
+# Explicit lint policy for CI. Newer ruff releases widen the default rule set,
+# so the selection is pinned here to keep `ruff check` results stable across
+# ruff versions. Extend deliberately (and fix the findings) rather than relying
+# on whatever the installed ruff enables by default.
+target-version = "py311"
+
+[lint]
+select = ["E4", "E7", "E9", "F"]
